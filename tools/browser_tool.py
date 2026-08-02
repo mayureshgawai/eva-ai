@@ -6,6 +6,7 @@ from concurrent.futures import Future
 
 from pydantic import BaseModel, Field
 
+from config.settings import settings
 from tools.base import Tool, ToolResult
 
 NAVIGATE_TIMEOUT_MS = 30_000
@@ -50,7 +51,7 @@ class _BrowserRuntime:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._lock = threading.Lock()
         self._playwright = None
-        self._browser = None
+        self._context = None
         self._page = None
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
@@ -80,8 +81,25 @@ class _BrowserRuntime:
         from playwright.async_api import async_playwright
 
         self._playwright = await async_playwright().start()
-        self._browser = await self._playwright.chromium.launch(headless=False)
-        self._page = await self._browser.new_page()
+        profile_dir = str(settings.data_dir / "browser_profile")
+
+        # Prefer the real, already-installed Google Chrome over Playwright's
+        # bundled minimal-codec testing build (better media codec support,
+        # and it's the actual browser installed on this machine, not a
+        # special automation-only build) - fall back to bundled Chromium if
+        # Chrome isn't installed. A *persistent* profile (not a fresh
+        # throwaway session every launch) is a normal Playwright feature, and
+        # more closely resembles how a returning human actually browses.
+        try:
+            self._context = await self._playwright.chromium.launch_persistent_context(
+                profile_dir, channel="chrome", headless=False
+            )
+        except Exception:  # noqa: BLE001 - fall back if Chrome isn't installed on this machine
+            self._context = await self._playwright.chromium.launch_persistent_context(
+                profile_dir, headless=False
+            )
+
+        self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
         return self._page
 
     async def _navigate(self, url: str) -> ToolResult:
@@ -92,6 +110,25 @@ class _BrowserRuntime:
         title = await page.title()
         text = await page.inner_text("body")
         return ToolResult(success=True, output=f"Opened '{title}'.\n{text[:MAX_TEXT_CHARS]}")
+
+    async def _settle(self, page) -> None:
+        """Wait for a page to actually finish updating after an action that might trigger
+        client-side (SPA-style) routing rather than a full navigation.
+
+        `wait_for_load_state("domcontentloaded")` fires on hard navigations,
+        but many sites (YouTube included) route between search results and a
+        video via History API + async rendering with no full reload - reading
+        `page.title()` right after that resolves gets stale content. Best
+        effort only: never fail the caller just because the page stayed busy.
+        """
+        try:
+            await page.wait_for_load_state("domcontentloaded")
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            await page.wait_for_load_state("networkidle", timeout=5_000)
+        except Exception:  # noqa: BLE001
+            pass
 
     async def _dismiss_consent_dialog(self, page) -> None:
         for text in _CONSENT_BUTTON_TEXTS:
@@ -123,7 +160,7 @@ class _BrowserRuntime:
                 candidate = candidates.nth(i)
                 if await candidate.is_visible():
                     await candidate.click(timeout=ACTION_TIMEOUT_MS)
-                    await self._page.wait_for_load_state("domcontentloaded")
+                    await self._settle(self._page)
                     title = await self._page.title()
                     return ToolResult(success=True, output=f"Clicked '{target}'. Now on '{title}'.")
             return ToolResult(success=False, error=f"No visible, clickable element containing '{target}' was found.")
@@ -155,7 +192,7 @@ class _BrowserRuntime:
             await field.fill(text, timeout=ACTION_TIMEOUT_MS)
             if submit:
                 await field.press("Enter")
-                await self._page.wait_for_load_state("domcontentloaded")
+                await self._settle(self._page)
         except Exception as exc:  # noqa: BLE001 - Playwright raises assorted timeout/locator error types
             return ToolResult(success=False, error=f"Could not type into '{target}': {exc}")
         title = await self._page.title()
@@ -168,10 +205,10 @@ class _BrowserRuntime:
         return ToolResult(success=True, output=text[:MAX_TEXT_CHARS])
 
     async def _close(self) -> ToolResult:
-        if self._browser is not None:
-            await self._browser.close()
+        if self._context is not None:
+            await self._context.close()
             await self._playwright.stop()
-            self._browser = None
+            self._context = None
             self._page = None
             self._playwright = None
         return ToolResult(success=True, output="Browser closed.")

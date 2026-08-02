@@ -179,7 +179,7 @@ can never crash the Executor), and exposes `describe_tools()` (name/description/
 
 ### Browser tool internals (`tools/browser_tool.py`)
 Unlike the other four (thin, stateless, `subprocess`/stdlib-only wrappers), the browser
-tool holds a **persistent** Chromium instance so a multi-step plan (navigate to a search
+tool holds a **persistent** browser context so a multi-step plan (navigate to a search
 page, then click a result by title) acts on the same page, and so playback/state
 survives after the tool call returns - closing the browser the instant a step finished
 would defeat the point of e.g. playing a video. Playwright's async API is bound to the
@@ -190,12 +190,28 @@ non-headless (a real visible window) since the point is for you to see/hear it -
 Eva doesn't close it (the browser subprocess isn't tied to Eva's process lifetime), so
 close it yourself or ask Eva to (`operation="close"`).
 
-Two reliability fixes worth calling out (found via live testing, not hypothetically):
-- **`click` is visibility-aware.** A naive `.first.click()` on a text match is a classic
-  Playwright trap - sites commonly render duplicate/hidden copies of an element
+Launches via `channel="chrome"` (the real, already-installed Google Chrome, not
+Playwright's bundled minimal-codec testing build) with a **persistent profile** under
+`data/browser_profile/` rather than a fresh throwaway session every launch - falls back
+to bundled Chromium if Chrome isn't installed. This is standard, well-documented
+Playwright usage, not fingerprint spoofing: no `navigator.webdriver` patching or other
+explicit anti-detection measures are used, since that would mean actively working
+around a site's bot-detection, not just improving codec support and behaving more like
+a normal returning browser session.
+
+Reliability fixes worth calling out (all found via live testing, not hypothetically):
+- **`click`/`type` are visibility-aware.** A naive `.first.click()` on a text match is a
+  classic Playwright trap - sites commonly render duplicate/hidden copies of an element
   (responsive layouts, a11y-only labels), so `.first` can grab one that's never visible,
-  and `.click()`'s auto-wait then times out at 15s with no useful explanation. `click`
-  instead walks the matches and clicks the first one that's actually `is_visible()`.
+  and `.click()`'s auto-wait then times out at 15s with no useful explanation. Both walk
+  the matches and act on the first one that's actually `is_visible()`.
+- **Post-click/type title reads wait for the page to actually settle.** Sites like
+  YouTube route from search results to a video via client-side (SPA/History API)
+  navigation, not a full reload - reading `page.title()` right after
+  `wait_for_load_state("domcontentloaded")` returned stale content (still showing the
+  search page) even though the click had genuinely worked. `_settle()` best-effort waits
+  for `networkidle` too (capped at 5s) before reading title, so Eva's own description of
+  what happened reflects where the page actually ended up.
 - **`type` exists because the Planner can't always guess a search URL.** The first
   working version only had `navigate`/`click`; asked to "play X on YouTube" a second
   time, the Planner navigated to the bare `youtube.com` homepage (no search query) and
