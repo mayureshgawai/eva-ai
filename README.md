@@ -200,6 +200,15 @@ around a site's bot-detection, not just improving codec support and behaving mor
 a normal returning browser session.
 
 Reliability fixes worth calling out (all found via live testing, not hypothetically):
+- **`click` falls back to keyword matching.** The Planner writes the whole plan upfront,
+  before any step has run - so `click`'s `target` is a *guess* at the real element's text
+  (a video title, say), not something read off the actual page. Asked to play "Calling"
+  by Metro Boomin, the Planner guessed `"Calling (feat. Metro Boomin)"` and then
+  `"Calling Metro Boomin (Official)"` - neither matched the real, differently-punctuated
+  title text, so the exact-substring match found nothing both times. `click` now falls
+  back to clicking the first visible link/button/heading whose text contains every
+  significant word of `target`, in any order, when no element literally contains the
+  full guessed phrase.
 - **`click`/`type` are visibility-aware.** A naive `.first.click()` on a text match is a
   classic Playwright trap - sites commonly render duplicate/hidden copies of an element
   (responsive layouts, a11y-only labels), so `.first` can grab one that's never visible,
@@ -224,15 +233,29 @@ Reliability fixes worth calling out (all found via live testing, not hypothetica
   after every `navigate`, since that overlay blocks interaction on most Google
   properties and many EU-facing sites and would otherwise cause the same kind of
   silent `click` failure.
+- **A locked profile falls back to a fresh one instead of crashing.** The browser is
+  deliberately never auto-closed (so playback/state survives a tool call returning), but
+  that means a *second*, separate Eva process (e.g. restarting `chat`) launching against
+  the same profile directory while an older instance is still alive fails outright -
+  Chrome allows only one process per profile. An earlier version of this fix tried to
+  have the new process reconnect to the already-running browser over CDP instead of
+  launching a competing instance; that doesn't work reliably with real Chrome (recent
+  versions block/ignore `--remote-debugging-port` for a persistent-profile launch,
+  specifically to prevent unauthenticated remote control - it silently did nothing).
+  Simpler, and actually verified working: if the primary profile is locked, launch
+  against a fresh, uniquely-suffixed profile directory instead. **Trade-off worth
+  knowing:** restarting `chat` while a browser is open gets you a *new* window, not the
+  old one back - close old windows yourself (or ask Eva to, `operation="close"`) if
+  they're piling up.
+- **`click`/`type`/`read_text` all call `_ensure_page()`.** They used to just check `if
+  self._page is None` and give up with "call navigate first" - but a fresh process has
+  no page yet regardless of whether a browser is already open, so `read_text` asked
+  right after a `navigate` finished in an *earlier* process failed for no good reason.
+  All operations now open (or launch) a page for themselves if one isn't already tracked.
 
-**Known limitation:** `click`/`type` matching is text/placeholder/label based, which is
-a reasonable first pass but not robust against every possible page structure - there's
-no deeper DOM/accessibility-tree reasoning yet.
-
-**Known limitation:** `click` matches an element by visible text (`page.get_by_text`),
-which is a reasonable first pass but not robust against ambiguous pages (multiple
-elements containing similar text) - there's no deeper DOM/accessibility-tree reasoning
-yet.
+**Known limitation:** `click`/`type` matching (exact or keyword-fallback) is
+text/placeholder/label based, which is a reasonable first pass but not robust against
+every possible page structure - there's no deeper DOM/accessibility-tree reasoning yet.
 
 ### Permission Manager (`permissions/manager.py`)
 Gates every write-capable tool call behind `settings.default_permission_level`:

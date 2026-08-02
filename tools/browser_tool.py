@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
+import time
 from concurrent.futures import Future
 
 from pydantic import BaseModel, Field
@@ -15,6 +17,8 @@ CONSENT_DISMISS_TIMEOUT_MS = 2_000
 CALL_TIMEOUT_SECONDS = 60
 MAX_TEXT_CHARS = 8_000
 MAX_CLICK_CANDIDATES = 20
+MAX_KEYWORD_CANDIDATES = 60
+_CLICKABLE_SELECTOR = "a, [role='link'], [role='button'], button, h1, h2, h3"
 
 # Best-effort cookie/consent dialog dismissal - not site-specific wording, this
 # covers the common phrasing used across most Google properties and many
@@ -81,26 +85,40 @@ class _BrowserRuntime:
         from playwright.async_api import async_playwright
 
         self._playwright = await async_playwright().start()
-        profile_dir = str(settings.data_dir / "browser_profile")
-
-        # Prefer the real, already-installed Google Chrome over Playwright's
-        # bundled minimal-codec testing build (better media codec support,
-        # and it's the actual browser installed on this machine, not a
-        # special automation-only build) - fall back to bundled Chromium if
-        # Chrome isn't installed. A *persistent* profile (not a fresh
-        # throwaway session every launch) is a normal Playwright feature, and
-        # more closely resembles how a returning human actually browses.
-        try:
-            self._context = await self._playwright.chromium.launch_persistent_context(
-                profile_dir, channel="chrome", headless=False
-            )
-        except Exception:  # noqa: BLE001 - fall back if Chrome isn't installed on this machine
-            self._context = await self._playwright.chromium.launch_persistent_context(
-                profile_dir, headless=False
-            )
-
+        self._context = await self._launch_context()
         self._page = self._context.pages[0] if self._context.pages else await self._context.new_page()
         return self._page
+
+    async def _launch_context(self):
+        """Launch a persistent browser context, degrading gracefully in two ways.
+
+        Note: an earlier version of this tried to make a *separate* Eva
+        process reconnect to an already-running browser over CDP (using a
+        fixed debugging port), so a fresh `chat` run wouldn't collide with
+        one left open from before. That doesn't work reliably with real
+        Chrome: recent Chrome versions block/ignore `--remote-debugging-port`
+        for a persistent-profile launch specifically to prevent unauthenticated
+        remote control - the "fix" silently did nothing. Simpler and actually
+        verified to work: if the primary profile is locked by an old instance,
+        just use a fresh, uniquely-suffixed one instead of trying to share it.
+        The trade-off is real and worth knowing: restarting `chat` while a
+        browser is open gets you a *new* window, not the old one back.
+        """
+        profile_dir = str(settings.data_dir / "browser_profile")
+        launch_kwargs = {"headless": False}
+
+        # Prefer the real, already-installed Google Chrome over Playwright's bundled
+        # minimal-codec testing build (better media codec support, and it's the actual
+        # browser installed on this machine, not a special automation-only build) -
+        # fall back to bundled Chromium if Chrome isn't installed.
+        last_error: Exception | None = None
+        for target_dir in (profile_dir, f"{profile_dir}_{int(time.time())}"):
+            for kwargs in ({"channel": "chrome", **launch_kwargs}, launch_kwargs):
+                try:
+                    return await self._playwright.chromium.launch_persistent_context(target_dir, **kwargs)
+                except Exception as exc:  # noqa: BLE001 - try the next option
+                    last_error = exc
+        raise last_error
 
     async def _navigate(self, url: str) -> ToolResult:
         page = await self._ensure_page()
@@ -141,29 +159,71 @@ class _BrowserRuntime:
             except Exception:  # noqa: BLE001 - best-effort only, never block navigation on this
                 continue
 
-    async def _click(self, target: str) -> ToolResult:
-        """Click the first *visible* element containing `target`.
+    async def _click_first_visible_exact(self, locator, max_count: int) -> bool:
+        """Click the first visible match. Plain `.first.click()` is a classic Playwright
+        trap: sites commonly render duplicate/hidden copies of an element (responsive
+        layouts, a11y-only labels), so `.first` can grab one that never becomes visible -
+        and `.click()`'s auto-wait then times out at 15s with no useful explanation.
+        Checking `is_visible()` ourselves and picking the first real match avoids that."""
+        count = min(await locator.count(), max_count)
+        for i in range(count):
+            candidate = locator.nth(i)
+            if await candidate.is_visible():
+                await candidate.click(timeout=ACTION_TIMEOUT_MS)
+                return True
+        return False
 
-        Plain `.first.click()` on a text locator is a classic trap: sites
-        commonly render duplicate/hidden copies of an element (responsive
-        layouts, a11y-only labels, etc.), so `.first` can grab one that will
-        never become visible - and `.click()` auto-waits for actionability,
-        so that fails as a 15s timeout with no useful explanation. Checking
-        `is_visible()` ourselves and picking the first real match avoids that.
+    async def _click_first_keyword_match(self, target: str) -> bool:
+        """Fallback for when no element's text literally contains `target`.
+
+        The Planner writes the whole plan upfront, before any step has run -
+        so `click`'s target is a *guess* at the real element's text (a video
+        title, say), not something read off the actual page. Real text
+        (exact punctuation/wording/order) rarely matches that guess
+        character-for-character, even when the obviously-intended element is
+        right there. This clicks the first visible link/button/heading whose
+        text contains every significant word of `target`, in any order.
         """
-        if self._page is None:
-            return ToolResult(success=False, error="No page is open - call operation='navigate' first.")
-        try:
-            candidates = self._page.get_by_text(target, exact=False)
-            count = min(await candidates.count(), MAX_CLICK_CANDIDATES)
-            for i in range(count):
-                candidate = candidates.nth(i)
-                if await candidate.is_visible():
+        keywords = [w.lower() for w in re.findall(r"[A-Za-z0-9]+", target) if len(w) > 2]
+        if not keywords:
+            return False
+
+        candidates = self._page.locator(_CLICKABLE_SELECTOR)
+        count = min(await candidates.count(), MAX_KEYWORD_CANDIDATES)
+        for i in range(count):
+            candidate = candidates.nth(i)
+            try:
+                if not await candidate.is_visible():
+                    continue
+                text = (await candidate.inner_text()).lower()
+            except Exception:  # noqa: BLE001 - element may detach mid-scan on a dynamic page
+                continue
+            if all(keyword in text for keyword in keywords):
+                try:
                     await candidate.click(timeout=ACTION_TIMEOUT_MS)
-                    await self._settle(self._page)
-                    title = await self._page.title()
-                    return ToolResult(success=True, output=f"Clicked '{target}'. Now on '{title}'.")
-            return ToolResult(success=False, error=f"No visible, clickable element containing '{target}' was found.")
+                    return True
+                except Exception:  # noqa: BLE001 - try the next candidate instead of failing outright
+                    continue
+        return False
+
+    async def _click(self, target: str) -> ToolResult:
+        try:
+            await self._ensure_page()
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult(success=False, error=f"Could not open a browser: {exc}")
+        try:
+            clicked = await self._click_first_visible_exact(
+                self._page.get_by_text(target, exact=False), MAX_CLICK_CANDIDATES
+            )
+            if not clicked:
+                clicked = await self._click_first_keyword_match(target)
+            if not clicked:
+                return ToolResult(
+                    success=False, error=f"No visible, clickable element matching '{target}' was found."
+                )
+            await self._settle(self._page)
+            title = await self._page.title()
+            return ToolResult(success=True, output=f"Clicked '{target}'. Now on '{title}'.")
         except Exception as exc:  # noqa: BLE001 - Playwright raises assorted timeout/locator error types
             return ToolResult(success=False, error=f"Could not click '{target}': {exc}")
 
@@ -183,8 +243,10 @@ class _BrowserRuntime:
         return None
 
     async def _type(self, target: str, text: str, submit: bool) -> ToolResult:
-        if self._page is None:
-            return ToolResult(success=False, error="No page is open - call operation='navigate' first.")
+        try:
+            await self._ensure_page()
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult(success=False, error=f"Could not open a browser: {exc}")
         try:
             field = await self._find_visible_input(target)
             if field is None:
@@ -199,18 +261,21 @@ class _BrowserRuntime:
         return ToolResult(success=True, output=f"Typed '{text}' into '{target}'. Now on '{title}'.")
 
     async def _read_text(self) -> ToolResult:
-        if self._page is None:
-            return ToolResult(success=False, error="No page is open - call operation='navigate' first.")
-        text = await self._page.inner_text("body")
+        try:
+            page = await self._ensure_page()
+        except Exception as exc:  # noqa: BLE001
+            return ToolResult(success=False, error=f"Could not open a browser: {exc}")
+        text = await page.inner_text("body")
         return ToolResult(success=True, output=text[:MAX_TEXT_CHARS])
 
     async def _close(self) -> ToolResult:
         if self._context is not None:
             await self._context.close()
+        if self._playwright is not None:
             await self._playwright.stop()
-            self._context = None
-            self._page = None
-            self._playwright = None
+        self._context = None
+        self._page = None
+        self._playwright = None
         return ToolResult(success=True, output="Browser closed.")
 
     def navigate(self, url: str) -> ToolResult:
