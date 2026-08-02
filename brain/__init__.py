@@ -1,1 +1,6 @@
-"""Central reasoning engine (the LLM "brain"): understands intent, decides, never executes directly. Implemented in Phase 2."""
+"""Central reasoning engine: understands intent, decides whether planning is needed, produces the response. Never executes actions directly."""
+
+from brain.brain import decide, summarize
+from brain.schemas import BrainDecision, Observation
+
+__all__ = ["BrainDecision", "Observation", "decide", "summarize"]

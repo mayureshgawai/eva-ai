@@ -1,1 +1,6 @@
-"""Task planner: breaks user requests into subtasks (ReAct / Plan-and-Execute). Implemented in Phase 2."""
+"""Planner: breaks a request into an ordered, executable task graph (Plan-and-Execute)."""
+
+from planner.planner import PlannerError, create_plan
+from planner.schemas import Plan, PlannedStep
+
+__all__ = ["Plan", "PlannedStep", "PlannerError", "create_plan"]

@@ -12,7 +12,7 @@ async def test_subscriber_receives_only_matching_event_type() -> None:
 
     bus.subscribe(EventType.TASK_CREATED, handler)
     await bus.publish(Event(event_type=EventType.TASK_CREATED, payload={"task_id": "1"}))
-    await bus.publish(Event(event_type=EventType.TASK_FINISHED, payload={"task_id": "1"}))
+    await bus.publish(Event(event_type=EventType.TASK_COMPLETED, payload={"task_id": "1"}))
 
     assert len(received) == 1
     assert received[0].payload["task_id"] == "1"

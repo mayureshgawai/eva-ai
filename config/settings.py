@@ -14,6 +14,7 @@ class LLMProvider(str, Enum):
     ANTHROPIC = "anthropic"
     GEMINI = "gemini"
     OLLAMA = "ollama"
+    OPENROUTER = "openrouter"
 
 
 class Settings(BaseSettings):
@@ -40,6 +41,12 @@ class Settings(BaseSettings):
     anthropic_api_key: str | None = None
     gemini_api_key: str | None = None
     ollama_base_url: str = "http://localhost:11434"
+    openrouter_api_key: str | None = None
+    openrouter_base_url: str = "https://openrouter.ai/api/v1"
+
+    # Search tool provider (Tavily - real web search, unlike DuckDuckGo's keyless
+    # Instant Answer API, which only covers encyclopedic/factual lookups)
+    tavily_api_key: str | None = None
 
     # Database
     database_url: str = "sqlite+aiosqlite:///./data/eva.db"

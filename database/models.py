@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime, timezone
+from enum import Enum
 
-from sqlalchemy import JSON, DateTime, ForeignKey, String, Text
+from sqlalchemy import JSON, DateTime, ForeignKey, Integer, String, Text
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database.base import Base
@@ -17,17 +18,38 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
+class TaskStatus(str, Enum):
+    """Lifecycle a Task moves through: CREATED -> PLANNED -> EXECUTING -> COMPLETED/FAILED.
+
+    A root task (one per user message) skips PLANNED/EXECUTING and goes
+    CREATED -> COMPLETED/FAILED when the Brain answers directly with no
+    planning required. Subtasks created by the Planner go through the full
+    lifecycle as the Executor runs them.
+    """
+
+    CREATED = "created"
+    PLANNED = "planned"
+    EXECUTING = "executing"
+    COMPLETED = "completed"
+    FAILED = "failed"
+
+
 class Task(Base):
     __tablename__ = "tasks"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_uuid)
-    description: Mapped[str] = mapped_column(Text)
-    status: Mapped[str] = mapped_column(String(32), default="pending")
+    goal: Mapped[str] = mapped_column(Text)
+    status: Mapped[str] = mapped_column(String(32), default=TaskStatus.CREATED.value)
+    parent_id: Mapped[str | None] = mapped_column(ForeignKey("tasks.id"), nullable=True)
+    assigned_tool: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    priority: Mapped[int] = mapped_column(Integer, default=0)
     result: Mapped[str | None] = mapped_column(Text, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=_utcnow, onupdate=_utcnow)
 
+    parent: Mapped["Task | None"] = relationship(back_populates="subtasks", remote_side=[id])
+    subtasks: Mapped[list["Task"]] = relationship(back_populates="parent")
     conversations: Mapped[list["Conversation"]] = relationship(back_populates="task")
     tool_executions: Mapped[list["ToolExecution"]] = relationship(back_populates="task")
 

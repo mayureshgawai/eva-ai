@@ -9,4 +9,4 @@ logs/*.log*
 .pytest_cache/
 .mypy_cache/
 *.egg-info/
-.claude/settings.local.json
+.claude/
